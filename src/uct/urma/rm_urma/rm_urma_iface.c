@@ -48,9 +48,13 @@ static ucs_stats_class_t uct_rm_urma_iface_stats_class = {
 #endif /* ENABLE_STATS */
 
 ucs_config_field_t uct_rm_urma_iface_config_table[] = {
-    {"RM_URMA_", "MAX_NUM_EPS=48", NULL,
+    {"RM_URMA_", "MAX_NUM_EPS=48;SEG_SIZE=4096", NULL,
      ucs_offsetof(uct_rm_urma_iface_config_t, super),
      UCS_CONFIG_TYPE_TABLE(uct_urma_iface_config_table)},
+
+    {"CTP_PRIORITY", "1",
+     "JFS priority for the RM/CTP Jetty. Must be a CTP priority on the device.",
+     ucs_offsetof(uct_rm_urma_iface_config_t, ctp_priority), UCS_CONFIG_TYPE_UINT},
 
     {"TX_JFC_LEN", "4096",
      "Length of send completion queue. This limits the total number of outstanding signaled sends.",
@@ -80,7 +84,10 @@ ucs_status_t uct_rm_urma_iface_flush(uct_iface_h tl_iface, unsigned flags, uct_c
     int count = 0;
     int i;
 
-    if (comp != NULL) {
+    if (iface->tx.error != UCS_OK) {
+        return iface->tx.error;
+    }
+    if ((comp != NULL) || (flags & UCT_FLUSH_FLAG_REMOTE)) {
         return UCS_ERR_UNSUPPORTED;
     }
 
@@ -89,7 +96,7 @@ ucs_status_t uct_rm_urma_iface_flush(uct_iface_h tl_iface, unsigned flags, uct_c
             continue;
         }
         ep = ucs_derived_of((uct_urma_ep_t *)iface->super.eps.start[i], uct_rm_urma_ep_t);
-        status = uct_ep_flush(&ep->super.super.super, 0, NULL);
+        status = uct_ep_flush(&ep->super.super.super, flags, NULL);
         if ((status == UCS_ERR_NO_RESOURCE) || (status == UCS_INPROGRESS)) {
             ++count;
         } else if (status != UCS_OK) {
@@ -128,11 +135,21 @@ static ucs_status_t uct_rm_urma_iface_query(uct_iface_h tl_iface, uct_iface_attr
         return status;
     }
 
-    iface_attr->ep_addr_len = sizeof(uct_rm_urma_ep_addr_params_t);
-    iface_attr->cap.flags |= UCT_IFACE_FLAG_CONNECT_TO_EP           |
-                             UCT_IFACE_FLAG_GET_BCOPY               |
-                             UCT_IFACE_FLAG_GET_ZCOPY;
-    iface_attr->latency.m += 1e-9; /* 1 ns per each extra QP */
+    /* Only AM short and bcopy have a validated RM wire format. Keep RMA,
+     * atomic, keepalive and zcopy out of UCP protocol selection. */
+    iface_attr->iface_addr_len = sizeof(uct_rm_urma_iface_addr_t);
+    iface_attr->ep_addr_len    = 0;
+    iface_attr->cap.flags &= UCT_IFACE_FLAG_AM_SHORT | UCT_IFACE_FLAG_AM_BCOPY |
+                             UCT_IFACE_FLAG_PENDING  | UCT_IFACE_FLAG_CB_SYNC;
+    iface_attr->cap.flags |= UCT_IFACE_FLAG_CONNECT_TO_IFACE;
+    /* The AM short path uses separate SGEs for the header and payload. */
+    if ((iface->super.config.max_send_sge < 2) ||
+        (iface->super.config.max_inline < sizeof(uct_urma_am_short_hdr_t))) {
+        iface_attr->cap.flags &= ~UCT_IFACE_FLAG_AM_SHORT;
+        iface_attr->cap.am.max_short = 0;
+    }
+    memset(&iface_attr->cap.atomic32, 0, sizeof(iface_attr->cap.atomic32));
+    memset(&iface_attr->cap.atomic64, 0, sizeof(iface_attr->cap.atomic64));
     iface_attr->overhead = 75e-9; /* Software overhead */
 
     return UCS_OK;
@@ -141,72 +158,87 @@ static ucs_status_t uct_rm_urma_iface_query(uct_iface_h tl_iface, uct_iface_attr
 static UCS_F_ALWAYS_INLINE void uct_rm_urma_update_tx_res(uct_rm_urma_iface_t *iface, uct_rm_urma_ep_t *ep,
                                                           unsigned count)
 {
-    /*
-     * PI (Previous Instruction) and CI (Current Instruction) values
-     * simulate hardware-level instruction registers. These values are designed
-     * to support single-wrap-around behavior (e.g., max_value + 1 = min_value),
-     * thus explicit wrap-around checks are omitted for performance.
-     *
-     * Note: Values are expected to wrap at most once between state updates.
-     *        No overflow/underflow validation is performed per design.
-     */
+    /* Per-EP consumer index, shared SQ and CQ credits. */
     ep->super.status.ci += count;
     uct_urma_iface_update_reads(&(iface->super));
-    ep->rm_urma_jetty.available += count;
+    iface->jetty.available += count;
     iface->super.tx.jfc_available += count;
 }
 
-static UCS_F_ALWAYS_INLINE uct_urma_iface_find_ep_t uct_rm_urma_get_ep_by_cr(uct_rm_urma_iface_t *iface,
-                                                                           urma_cr_t *cr, uct_rm_urma_ep_t **ep)
+static UCS_F_ALWAYS_INLINE uct_urma_iface_find_ep_t
+uct_rm_urma_get_ep_by_cr(uct_rm_urma_iface_t *iface, urma_cr_t *cr,
+                       uct_rm_urma_ep_t **ep)
 {
-    uct_urma_ep_t *find_ep = uct_urma_iface_lookup_ep(&iface->super, cr);
-    uct_rm_urma_ep_t *rm_ep = ucs_derived_of(find_ep, uct_rm_urma_ep_t);
+    uint32_t id = cr->user_ctx >> UCT_URMA_EP_ID_OFFSET;
+    uct_urma_ep_t *base_ep;
 
-    if (ucs_unlikely(__ucs_ptr_array_is_free(find_ep))) {
+    if (id >= iface->super.eps.size) {
         return UCT_URMA_EP_NOT_EXIST;
     }
-
-    *ep = rm_ep;
+    base_ep = (uct_urma_ep_t *)iface->super.eps.start[id];
+    if (__ucs_ptr_array_is_free(base_ep)) {
+        return UCT_URMA_EP_NOT_EXIST;
+    }
+    *ep = ucs_derived_of(base_ep, uct_rm_urma_ep_t);
     return UCT_URMA_FIND_DATA_EP;
+}
+
+void uct_rm_urma_iface_set_failed(uct_rm_urma_iface_t *iface, ucs_status_t status)
+{
+    urma_jetty_attr_t attr = { .mask = JETTY_STATE,
+                               .state = URMA_JETTY_STATE_ERROR };
+    uct_rm_urma_ep_t *ep;
+    unsigned i;
+
+    if (iface->tx.error != UCS_OK) {
+        return;
+    }
+    iface->tx.error = status;
+    ++iface->tx.progressing;
+    if (urma_modify_jetty(iface->jetty.jetty, &attr) != URMA_SUCCESS) {
+        ucs_warn("Failed to stop RM shared Jetty; retaining outstanding buffers");
+    }
+    /* A shared-Jetty failure conservatively affects all its EPs. No recovery
+     * or per-peer fault isolation is claimed by R1. This scan is error-only. */
+    for (i = 0; i < iface->super.eps.size; ++i) {
+        if (__ucs_ptr_array_is_free(iface->super.eps.start[i])) {
+            continue;
+        }
+        ep = (uct_rm_urma_ep_t *)iface->super.eps.start[i];
+        if (ep->closing || (ep->super.flags & UCT_RM_URMA_EP_FLAG_ERR_HANDLER_INVOKED)) {
+            continue;
+        }
+        ep->super.flags |= UCT_RM_URMA_EP_FLAG_ERR_HANDLER_INVOKED;
+        ucs_arbiter_group_desched(&iface->tx.arbiter, &ep->arb_group);
+        uct_iface_handle_ep_err(&iface->super.super.super,
+                               &ep->super.super.super, status);
+    }
+    --iface->tx.progressing;
 }
 
 static void uct_rm_urma_handle_failure(uct_urma_iface_t *urma_iface, urma_cr_t *cr)
 {
     uct_rm_urma_iface_t *iface = ucs_derived_of(urma_iface, uct_rm_urma_iface_t);
-    uct_rm_urma_ep_t *ep = NULL;
-    uct_urma_iface_find_ep_t ret;
-    ucs_log_level_t log_lvl;
-    ucs_status_t ep_status;
-    ucs_status_t status;
-    unsigned desc_count;
+    ucs_status_t status = (cr->status == URMA_CR_ACK_TIMEOUT_ERR ||
+                          cr->status == URMA_CR_RNR_RETRY_CNT_EXC_ERR) ?
+                         UCS_ERR_ENDPOINT_TIMEOUT : UCS_ERR_IO_ERROR;
+    ucs_error("RM/CTP completion error: status=%u", cr->status);
+    uct_rm_urma_iface_set_failed(iface, status);
+}
 
-    ret = uct_rm_urma_get_ep_by_cr(iface, cr, &ep);
-    if (ret == UCT_URMA_EP_NOT_EXIST) {
-        return;
+void uct_rm_urma_iface_gc(uct_rm_urma_iface_t *iface)
+{
+    uct_rm_urma_ep_t *ep, *tmp;
+
+    ++iface->tx.progressing;
+    ucs_list_for_each_safe(ep, tmp, &iface->tx.retired, retired_list) {
+        if (ep->super.status.pi != ep->super.status.ci) {
+            continue;
+        }
+        ucs_list_del(&ep->retired_list);
+        UCS_CLASS_DELETE(uct_rm_urma_ep_t, ep);
     }
-
-    ep_status = uct_urma_iface_completion_err_proc(&iface->super, cr, ep->rm_urma_jetty.jetty, &(ep->super), NULL);
-    desc_count = uct_urma_iface_get_tx_res_count(&ep->super, cr);
-    uct_rm_urma_ep_txqp_purge_outstanding(iface, &ep->super.txqp,
-                                          ep_status, ep->super.status.ci + desc_count, 0);
-
-    /* Don't need to invoke UCT pending requests for a given UCT EP */
-    ucs_arbiter_group_desched(&iface->tx.arbiter, &ep->arb_group);
-    uct_rm_urma_update_tx_res(iface, ep, desc_count);
-
-    if (ep->super.flags & (UCT_RM_URMA_EP_FLAG_ERR_HANDLER_INVOKED |
-                           UCT_RM_URMA_EP_FLAG_FLUSH_CANCEL)) {
-        return;
-    }
-
-    ep->super.flags |= UCT_RM_URMA_EP_FLAG_ERR_HANDLER_INVOKED;
-
-    status  = uct_iface_handle_ep_err(&iface->super.super.super,
-                                      &ep->super.super.super, ep_status);
-    log_lvl = uct_urma_iface_failure_log_level(&iface->super.super, status,
-                                               ep_status);
-
-    ucs_log(log_lvl, "Send completion with error: %u", cr->status);
+    --iface->tx.progressing;
 }
 
 ucs_status_t uct_rm_urma_iface_fc_handler(uct_urma_iface_t *urma_iface, void *arg, urma_cr_t *cr, unsigned flags)
@@ -224,7 +256,9 @@ ucs_status_t uct_rm_urma_iface_fc_handler(uct_urma_iface_t *urma_iface, void *ar
     length = cr->completion_len - sizeof(*hdr);
     fc_hdr = uct_rm_urma_fc_get_fc_hdr(hdr->am_id);
 
-    ucs_assert(iface->super.config.fc_enabled);
+    if (!iface->super.config.fc_enabled || (ep_id >= iface->super.eps.size)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
 
     ep = (uct_rm_urma_ep_t *)(iface->super.eps.start[ep_id]);
     if ((__ucs_ptr_array_is_free(ep)) || (ep->super.flags & UCT_RM_URMA_EP_FLAG_FLUSH_CANCEL)) {
@@ -307,7 +341,7 @@ static uct_urma_iface_ops_t uct_rm_urma_iface_ops = {
         .iface_vfs_refresh     = (uct_iface_vfs_refresh_func_t)ucs_empty_function,
         .ep_query              = (uct_ep_query_func_t)ucs_empty_function_return_unsupported,
         .ep_invalidate         = (uct_ep_invalidate_func_t)ucs_empty_function_return_unsupported,
-        .ep_connect_to_ep_v2   = uct_rm_urma_ep_connect_to_ep_v2,
+        .ep_connect_to_ep_v2   = ucs_empty_function_return_unsupported,
         .iface_is_reachable_v2 = uct_urma_iface_is_reachable
     },
     .create_jfc     = uct_urma_create_jfc,
@@ -321,6 +355,18 @@ static unsigned uct_rm_urma_iface_do_progress(uct_iface_h tl_iface)
 {
     uct_rm_urma_iface_t *iface = ucs_derived_of(tl_iface, uct_rm_urma_iface_t);
     return iface->progress(iface);
+}
+
+static ucs_status_t uct_rm_urma_iface_get_address(uct_iface_h tl_iface, uct_iface_addr_t *addr)
+{
+    uct_rm_urma_iface_t *iface = ucs_derived_of(tl_iface, uct_rm_urma_iface_t);
+    uct_rm_urma_iface_addr_t remote = {
+        .jetty_id = iface->jetty.jetty->jetty_id.id,
+        .version  = UCT_RM_URMA_ADDR_VERSION
+    };
+
+    memcpy(addr, &remote, sizeof(remote));
+    return UCS_OK;
 }
 
 static uct_iface_ops_t uct_rm_urma_iface_tl_ops = {
@@ -342,11 +388,11 @@ static uct_iface_ops_t uct_rm_urma_iface_tl_ops = {
     .ep_pending_purge         = uct_rm_urma_ep_pending_purge,
     .ep_flush                 = uct_rm_urma_ep_flush,
     .ep_fence                 = uct_rm_urma_ep_fence,
-    .ep_check                 = uct_rm_urma_ep_check,
+    .ep_check                 = ucs_empty_function_return_unsupported,
     .ep_create                = UCS_CLASS_NEW_FUNC_NAME(uct_rm_urma_ep_t),
-    .ep_destroy               = UCS_CLASS_DELETE_FUNC_NAME(uct_rm_urma_ep_t),
-    .ep_get_address           = uct_rm_urma_ep_get_address,
-    .ep_connect_to_ep         = uct_rm_urma_ep_connect_to_ep,
+    .ep_destroy               = uct_rm_urma_ep_destroy,
+    .ep_get_address           = ucs_empty_function_return_unsupported,
+    .ep_connect_to_ep         = ucs_empty_function_return_unsupported,
     .iface_flush              = uct_rm_urma_iface_flush,
     .iface_fence              = uct_urma_iface_fence,
     .iface_progress_enable    = uct_rm_urma_iface_common_progress_enable,
@@ -357,7 +403,7 @@ static uct_iface_ops_t uct_rm_urma_iface_tl_ops = {
     .iface_close              = UCS_CLASS_DELETE_FUNC_NAME(uct_rm_urma_iface_t),
     .iface_query              = uct_rm_urma_iface_query,
     .iface_get_device_address = uct_urma_iface_get_device_address,
-    .iface_get_address        = ucs_empty_function_return_success,
+    .iface_get_address        = uct_rm_urma_iface_get_address,
     .iface_is_reachable       = uct_urma_base_iface_is_reachable
 };
 
@@ -372,11 +418,22 @@ static ucs_status_t uct_rm_urma_iface_check_validity(const uct_iface_params_t *p
         return ret;
     }
 
+    /* RC credit grants are addressed to a remote EP ID. RM exchanges only
+     * iface addresses, so do not accept an RC-only credit configuration. */
+    if (config->super.fc.enable) {
+        ucs_error("RM/CTP does not support RC FC_ENABLE");
+        return UCS_ERR_UNSUPPORTED;
+    }
+    if ((config->ctp_priority > URMA_MAX_PRIORITY) || (config->tx_jfc_len < 2) ||
+        (config->super.seg_size <= sizeof(uct_urma_hdr_t)) ||
+        (config->super.seg_size > UCT_RM_URMA_CTP_SEG_SIZE)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
     return UCS_OK;
 }
 
 static ucs_status_t uct_rm_urma_create_urma_resources(uct_rm_urma_iface_t *iface, const uct_urma_device_t *dev,
-                                                      const uct_urma_iface_init_attr_t *init_attr)
+                                                      unsigned priority)
 {
     ucs_status_t status;
 
@@ -390,7 +447,7 @@ static ucs_status_t uct_rm_urma_create_urma_resources(uct_rm_urma_iface_t *iface
                 .order_type = URMA_DEF_ORDER
             }
         },
-        .trans_mode             = URMA_TM_RC,
+        .trans_mode             = URMA_TM_RM,
         .max_sge                = 1,
         .min_rnr_timer          = URMA_TYPICAL_MIN_RNR_TIMER,
         .jfc                    = iface->super.jfc[UCT_URMA_DIR_RX],
@@ -402,44 +459,58 @@ static ucs_status_t uct_rm_urma_create_urma_resources(uct_rm_urma_iface_t *iface
         return status;
     }
 
-    return UCS_OK;
+    status = uct_rm_urma_iface_create_jetty(iface, priority);
+    if (status != UCS_OK) {
+        uct_urma_destroy_jfr(iface->super.rx.jfr);
+    }
+    return status;
 }
 
-static UCS_F_ALWAYS_INLINE void uct_rm_urma_update_tx_res_by_cr(uct_rm_urma_ep_t *ep, urma_cr_t *cr,
-                                                                uct_rm_urma_iface_t *iface)
+static void uct_rm_urma_deal_with_send_cr(uct_rm_urma_iface_t *iface,
+                                        urma_cr_t *cr, int count)
 {
-    uct_urma_tx_que_status_t *status = &ep->super.status;
-    uct_urma_tx_queue_t *txqp = &ep->super.txqp;
-    unsigned desc_count;
-
-    desc_count = uct_urma_iface_get_tx_res_count(&ep->super, cr);
-
-    uct_urma_iface_txqp_completion_desc(txqp, status->ci + desc_count);
-    uct_rm_urma_update_tx_res(iface, ep, desc_count);
-}
-
-static UCS_F_ALWAYS_INLINE void uct_rm_urma_deal_with_send_cr(uct_rm_urma_iface_t *iface, urma_cr_t *cr, int count)
-{
-    uct_rm_urma_ep_t *ep = NULL;
-    uct_urma_iface_find_ep_t ret;
+    uct_rm_urma_ep_t *ep;
+    unsigned completed;
     int i;
 
-    for (i = 0; i < count; i++) {
-        if (ucs_unlikely(cr[i].status != URMA_CR_SUCCESS)) {
-            UCS_STATS_UPDATE_COUNTER(iface->super.stats, UCT_URMA_IFACE_STAT_TX_DL_CR_ERR, 1);
-            ucs_error("The send cr status is err: %m; status:%u.", cr[i].status);
-            iface->super.ops->handle_failure(&iface->super, &cr[i]);
+    for (i = 0; i < count; ++i) {
+        if (((cr[i].status == URMA_CR_WR_SUSPEND_DONE) &&
+             !cr[i].flag.bs.suspend_done) ||
+            ((cr[i].status == URMA_CR_WR_FLUSH_ERR_DONE) &&
+             !cr[i].flag.bs.flush_err_done)) {
+            /* These synthetic CRs have no valid user_ctx. */
+            uct_rm_urma_handle_failure(&iface->super, &cr[i]);
             continue;
         }
-
-        ret = uct_rm_urma_get_ep_by_cr(iface, &cr[i], &ep);
-        if (ucs_unlikely(ret == UCT_URMA_EP_NOT_EXIST)) {
+        if (uct_rm_urma_get_ep_by_cr(iface, &cr[i], &ep) == UCT_URMA_EP_NOT_EXIST) {
+            ucs_error("RM/CTP TX completion has no matching EP, status=%u", cr[i].status);
+            uct_rm_urma_iface_set_failed(iface, UCS_ERR_IO_ERROR);
             continue;
         }
-
-        uct_rm_urma_update_tx_res_by_cr(ep, &cr[i], iface);
-        ucs_arbiter_group_schedule(&iface->tx.arbiter, &ep->arb_group);
-        ucs_arbiter_dispatch(&iface->tx.arbiter, 1, uct_rm_urma_ep_process_pending, NULL);
+        completed = uct_urma_iface_get_tx_res_count(&ep->super, &cr[i]);
+        /* Every submitted WR requests a CQE and outorder_comp is disabled.
+         * Reject stale/out-of-order completions instead of over-crediting. */
+        if ((completed != 1) || (ep->super.status.pi == ep->super.status.ci)) {
+            ucs_error("Unexpected RM/CTP completion: ep=%u pi=%u ci=%u count=%u status=%u",
+                      ep->super.ep_id, ep->super.status.pi, ep->super.status.ci,
+                      completed, cr[i].status);
+            uct_rm_urma_iface_set_failed(iface, UCS_ERR_IO_ERROR);
+            continue;
+        }
+        uct_rm_urma_update_tx_res(iface, ep, 1);
+        if (cr[i].status != URMA_CR_SUCCESS) {
+            uct_rm_urma_handle_failure(&iface->super, &cr[i]);
+        }
+        if ((cr[i].status != URMA_CR_SUCCESS) ||
+            ep->closing || (ep->super.flags & UCT_RM_URMA_EP_FLAG_FLUSH_CANCEL)) {
+            uct_rm_urma_ep_txqp_purge_outstanding(iface, &ep->super.txqp,
+                                                 UCS_ERR_CANCELED,
+                                                 ep->super.status.ci, 0);
+        } else {
+            /* Credit first; callbacks may send or request EP destruction. */
+            uct_urma_iface_txqp_completion_desc(&ep->super.txqp,
+                                             ep->super.status.ci);
+        }
     }
 }
 
@@ -450,7 +521,11 @@ static UCS_F_ALWAYS_INLINE unsigned uct_rm_urma_iface_poll_tx(uct_rm_urma_iface_
     int count;
 
     count = urma_poll_jfc(iface->super.jfc[UCT_URMA_DIR_TX], cr_cnt, cr);
-    if (ucs_likely(count <= 0)) {
+    if (ucs_unlikely(count < 0)) {
+        uct_rm_urma_iface_set_failed(iface, UCS_ERR_IO_ERROR);
+        return 0;
+    }
+    if (count == 0) {
         return 0;
     }
 
@@ -460,22 +535,23 @@ static UCS_F_ALWAYS_INLINE unsigned uct_rm_urma_iface_poll_tx(uct_rm_urma_iface_
     return (unsigned)count;
 }
 
-static UCS_F_ALWAYS_INLINE int uct_rm_urma_iface_check_if_poll_tx(const uct_rm_urma_iface_t *iface, unsigned count)
-{
-    return (count == 0) || iface->super.config.tx_poll_always;
-}
-
 static unsigned uct_rm_urma_iface_progress(void *arg)
 {
     uct_rm_urma_iface_t *iface = arg;
     unsigned count;
 
-    count = uct_urma_iface_poll_rx(&iface->super, UCT_RM_URMA_EP_FC_MASK);
-    if (!uct_rm_urma_iface_check_if_poll_tx(iface, count)) {
-        return count;
+    if (iface->tx.progressing) {
+        return 0;
     }
-
-    return uct_rm_urma_iface_poll_tx(iface);
+    ++iface->tx.progressing;
+    count = uct_urma_iface_poll_rx(&iface->super, UCT_RM_URMA_EP_FC_MASK);
+    count += uct_rm_urma_iface_poll_tx(iface);
+    if ((iface->tx.error == UCS_OK) && !ucs_arbiter_is_empty(&iface->tx.arbiter)) {
+        ucs_arbiter_dispatch(&iface->tx.arbiter, 1, uct_rm_urma_ep_process_pending, NULL);
+    }
+    uct_rm_urma_iface_gc(iface);
+    --iface->tx.progressing;
+    return count;
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t uct_rm_urma_iface_fc_init(uct_rm_urma_iface_t *iface,
@@ -515,6 +591,18 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_rm_urma_init_iface_attr(uct_rm_urma_
 
     iface->progress = uct_rm_urma_iface_progress;
     ucs_arbiter_init(&iface->tx.arbiter);
+    ucs_list_head_init(&iface->targets);
+    ucs_list_head_init(&iface->tx.retired);
+    iface->tx.progressing = 0;
+    iface->tx.error = UCS_OK;
+    iface->fc_desc = NULL;
+    /* Per-EP moderation could fill a shared SQ without generating a CQE. */
+    iface->super.config.tx_jfc_moderation = 0;
+    iface->super.config.max_inline = ucs_min(iface->super.config.max_inline,
+                                              iface->super.config.seg_size);
+    if ((iface->super.config.tx_max_wr < 2) || (iface->super.tx.jfc_available <= 0)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
 
     /* Flush mode */
     if (config->flush_mode == UCT_RM_URMA_FLUSH_MODE_AUTO) {
@@ -604,7 +692,7 @@ static UCS_CLASS_INIT_FUNC(uct_rm_urma_iface_t, uct_md_h tl_md, uct_worker_h wor
         goto err_destroy_stats;
     }
 
-    status = uct_rm_urma_create_urma_resources(self, dev, &init_attr);
+    status = uct_rm_urma_create_urma_resources(self, dev, config->ctp_priority);
     if (status != UCS_OK) {
         ucs_error("rm_urma: failed to create URMA resources");
         goto err_destroy_stats;
@@ -621,8 +709,15 @@ static UCS_CLASS_INIT_FUNC(uct_rm_urma_iface_t, uct_md_h tl_md, uct_worker_h wor
     return UCS_OK;
 
 err_destroy_mempool:
+    if (urma_delete_jetty(self->jetty.jetty) != URMA_SUCCESS) {
+        ucs_fatal("Failed to stop RM Jetty during rollback");
+    }
     uct_urma_destroy_jfr(self->super.rx.jfr);
 err_destroy_stats:
+    if (self->fc_desc != NULL) {
+        ucs_mpool_put(self->fc_desc);
+    }
+    ucs_arbiter_cleanup(&self->tx.arbiter);
     UCS_STATS_NODE_FREE(self->stats);
 err:
     return status;
@@ -630,10 +725,32 @@ err:
 
 static UCS_CLASS_CLEANUP_FUNC(uct_rm_urma_iface_t)
 {
+    uct_rm_urma_ep_t *ep;
+    uct_rm_urma_target_t *target, *tmp;
+
     ucs_trace_func("");
 
     uct_base_iface_progress_disable(&self->super.super.super, UCT_PROGRESS_SEND | UCT_PROGRESS_RECV);
+    ++self->tx.progressing;
+    self->tx.error = UCS_ERR_CANCELED;
+    /* Release DMA buffers and remote targets only after stopping the SQ. */
+    if (urma_delete_jetty(self->jetty.jetty) != URMA_SUCCESS) {
+        ucs_fatal("Failed to stop RM shared Jetty");
+    }
+    ucs_list_for_each(ep, &self->tx.retired, retired_list) {
+        ep->super.status.ci = ep->super.status.pi;
+    }
+    uct_rm_urma_iface_gc(self);
+    ucs_list_for_each_safe(target, tmp, &self->targets, list) {
+        ucs_assert(target->refs == 0);
+        if (urma_unimport_jetty(target->jetty) != URMA_SUCCESS) {
+            ucs_warn("Failed to unimport RM target at iface close");
+        }
+        ucs_list_del(&target->list);
+        ucs_free(target);
+    }
     uct_urma_destroy_jfr(self->super.rx.jfr);
+    ucs_arbiter_cleanup(&self->tx.arbiter);
     UCS_STATS_NODE_FREE(self->stats);
     ucs_mpool_cleanup(&self->tx.pending_mp, 1);
     if (self->fc_desc != NULL) {
@@ -659,8 +776,6 @@ static ucs_status_t uct_rm_urma_query_tl_devices(uct_md_h md,
                                        num_tl_devices_p);
 }
 
-/* Build the transport descriptor without registering it. The copied data
- * path still uses RC/RTP. Register only after switching to RM/CTP. */
-UCT_TL_DEFINE_ENTRY(&uct_urma_component, rm_urma, uct_rm_urma_query_tl_devices,
+UCT_TL_DEFINE(&uct_urma_component, rm_urma, uct_rm_urma_query_tl_devices,
                     uct_rm_urma_iface_t, "RM_URMA_", uct_rm_urma_iface_config_table,
                     uct_rm_urma_iface_config_t);

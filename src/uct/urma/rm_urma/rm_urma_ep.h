@@ -17,43 +17,17 @@
 
 #define RM_URMA_UNSIGNALED_INF UINT16_MAX
 
-typedef struct uct_rm_urma_jetty {
-    urma_jetty_t                    *jetty;
-    int16_t                         available;
-} uct_rm_urma_jetty_t;
-
 struct uct_rm_urma_ep {
     uct_urma_ep_t                   super;
-    uct_rm_urma_jetty_t             rm_urma_jetty;
+    uct_rm_urma_jetty_t             *rm_urma_jetty;
     uint64_t                        ka_va_addr;
     urma_target_seg_t               *ka_tseg;
     ucs_arbiter_group_t             arb_group;
     urma_target_jetty_t             *tjetty;
-    urma_tp_t                       tp;
+    uct_rm_urma_target_t            *target;
+    ucs_list_link_t                 retired_list;
+    int                             closing;
 };
-
-typedef struct uct_rm_urma_ep_addr {
-    uint32_t jetty_id;
-    uint32_t tpn;
-    /* Following fields appear in this order (if specified by jetty_idd).
-     * - uint32_t ep_id
-     * - uint64_t seg_va
-     * - uint64_t seg_len
-     * - uint32_t seg_flag
-     * - uint32_t seg_token_id
-     * - urma_transport_mode_t trans_mode;
-     */
-} UCS_S_PACKED uct_rm_urma_ep_addr_t;
-
-typedef struct uct_rm_urma_ep_addr_params {
-    uint32_t              jetty_id;
-    uint32_t              ep_id;
-    uint64_t              seg_va;
-    uint64_t              seg_len;
-    uint32_t              seg_flag;
-    uint32_t              seg_token_id;
-    urma_transport_mode_t trans_mode;
-} uct_rm_urma_ep_addr_params_t;
 
 /*
  * Auxillary AM ID bits used by FC protocol.
@@ -101,9 +75,9 @@ enum {
  */
 #define UCT_RM_URMA_EP_FC_MASK UCT_RM_URMA_EP_FC_PURE_GRANT
 
-static inline int16_t uct_rm_urma_outstanding_queue_available(uct_rm_urma_ep_t *ep)
+static inline int uct_rm_urma_outstanding_queue_available(uct_rm_urma_ep_t *ep)
 {
-    return ep->rm_urma_jetty.available;
+    return ep->rm_urma_jetty->available;
 }
 
 static UCS_F_ALWAYS_INLINE uint8_t
@@ -143,6 +117,12 @@ static UCS_F_ALWAYS_INLINE uint8_t uct_rm_urma_fc_get_fc_hdr(uint8_t id)
 
 #define UCT_RM_URMA_CHECK_RES(_iface, _ep) \
     { \
+        if (ucs_unlikely((_iface)->tx.error != UCS_OK)) { \
+            return (_iface)->tx.error; \
+        } \
+        if (ucs_unlikely((_ep)->closing || ((_ep)->super.flags & UCT_RM_URMA_EP_FLAG_FLUSH_CANCEL))) { \
+            return UCS_ERR_CANCELED; \
+        } \
         ucs_assert(_ep->super.flags & UCT_RM_URMA_EP_FLAG_CONNECTED); \
         UCT_RM_URMA_CHECK_JFC_RET(_iface, _ep, UCS_ERR_NO_RESOURCE) \
         UCT_RM_URMA_CHECK_TX_QUEUE_RET(_ep, UCS_ERR_NO_RESOURCE) \
@@ -256,19 +236,13 @@ ucs_status_t uct_rm_urma_ep_flush(uct_ep_h tl_ep, unsigned flags,
                                   uct_completion_t *comp);
 ucs_status_t uct_rm_urma_ep_fence(uct_ep_h tl_ep, unsigned flags);
 ucs_status_t uct_rm_urma_ep_check(uct_ep_h tl_ep, unsigned flags, uct_completion_t *comp);
-ucs_status_t uct_rm_urma_ep_get_address(uct_ep_h tl_ep, uct_ep_addr_t *addr);
-ucs_status_t uct_rm_urma_ep_connect_to_ep(uct_ep_h tl_ep,
-                                          const uct_device_addr_t *dev_addr,
-                                          const uct_ep_addr_t *ep_addr);
+void uct_rm_urma_ep_destroy(uct_ep_h tl_ep);
+ucs_status_t uct_rm_urma_iface_create_jetty(uct_rm_urma_iface_t *iface, unsigned priority);
 ucs_status_t uct_rm_urma_ep_fc_grant(uct_pending_req_t *self);
 ucs_arbiter_cb_result_t uct_rm_urma_ep_process_pending(ucs_arbiter_t *arbiter, ucs_arbiter_group_t *group,
                                                        ucs_arbiter_elem_t *elem, void *arg);
 void uct_rm_urma_ep_txqp_purge_outstanding(uct_rm_urma_iface_t *iface, uct_urma_tx_queue_t *txqp,
                                            ucs_status_t status, uint32_t sn, int warn);
-
-ucs_status_t uct_rm_urma_ep_connect_to_ep_v2(uct_ep_h tl_ep, const uct_device_addr_t *dev_addr,
-                                             const uct_ep_addr_t *ep_addr,
-                                             const uct_ep_connect_to_ep_params_t *param);
 
 UCS_CLASS_DECLARE(uct_rm_urma_ep_t, const uct_ep_params_t *);
 UCS_CLASS_DECLARE_NEW_FUNC(uct_rm_urma_ep_t, uct_ep_t, const uct_ep_params_t *);

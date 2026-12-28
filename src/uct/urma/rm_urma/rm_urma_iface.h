@@ -14,6 +14,7 @@
 #include <uct/urma/base/urma_iface.h>
 #include <uct/base/uct_iov.inl>
 #include <ucs/datastruct/ptr_array.h>
+#include <ucs/datastruct/list.h>
 
 #include <urma_api.h>
 
@@ -42,9 +43,32 @@ typedef struct uct_rm_urma_pending_req {
     uct_ep_t          *ep;
 } uct_rm_urma_pending_req_t;
 
+/* The device address already carries EID and UASID. */
+typedef struct uct_rm_urma_iface_addr {
+    uint32_t jetty_id;
+    uint8_t  version;
+} UCS_S_PACKED uct_rm_urma_iface_addr_t;
+
+#define UCT_RM_URMA_ADDR_VERSION 1
+#define UCT_RM_URMA_CTP_SEG_SIZE 4096u
+
+typedef struct uct_rm_urma_jetty {
+    urma_jetty_t *jetty;
+    int          available;
+} uct_rm_urma_jetty_t;
+
+typedef struct uct_rm_urma_target {
+    ucs_list_link_t      list;
+    urma_jetty_id_t      id;
+    urma_target_jetty_t *jetty;
+    unsigned             refs;
+} uct_rm_urma_target_t;
+
 struct uct_rm_urma_iface {
     uct_urma_iface_t             super;
     ucs_callback_t               progress;
+    uct_rm_urma_jetty_t          jetty;
+    ucs_list_link_t              targets;
     uct_urma_iface_send_desc_t   *fc_desc; /* used when max_inline is zero */
     struct {
         /* Threshold to send "soft" FC credit request. The peer will try to
@@ -55,6 +79,9 @@ struct uct_rm_urma_iface {
     struct {
         ucs_mpool_t            pending_mp; /* pool for FC grant and keepalive pending requests */
         ucs_arbiter_t          arbiter;
+        ucs_list_link_t        retired;
+        unsigned               progressing;
+        ucs_status_t           error;
 #if UCS_ENABLE_ASSERT
         int                    in_pending;
 #endif
@@ -67,6 +94,7 @@ typedef struct uct_rm_urma_iface_config {
     uct_urma_iface_config_t    super;
     unsigned                   flush_mode;
     unsigned                   tx_jfc_len;
+    unsigned                   ctp_priority;
     double                     soft_thresh;
 } uct_rm_urma_iface_config_t;
 
@@ -103,5 +131,5 @@ uct_rm_urma_iface_check_pending(uct_rm_urma_iface_t *iface, ucs_arbiter_group_t 
     ucs_assert(iface->tx.in_pending || ucs_arbiter_group_is_empty(arb_group));
 }
 
-void uct_rm_urma_available_set(uct_rm_urma_iface_t *iface, uint8_t jfs_idx, int16_t val);
+void uct_rm_urma_iface_gc(uct_rm_urma_iface_t *iface);
 #endif
