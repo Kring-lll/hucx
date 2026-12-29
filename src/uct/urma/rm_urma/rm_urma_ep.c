@@ -336,62 +336,100 @@ err_free_desc:
     return ret;
 }
 
+/* One registered contiguous buffer per WR. UCP splits at the advertised
+ * limit. Never post a partial WR list that could be retried as a whole. */
+static ucs_status_t
+uct_rm_urma_ep_rma_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, size_t iovcnt,
+                         uint64_t remote_addr, uct_rkey_t rkey,
+                         uct_completion_t *comp, int is_get)
+{
+    uct_rm_urma_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rm_urma_iface_t);
+    uct_rm_urma_ep_t *ep = ucs_derived_of(tl_ep, uct_rm_urma_ep_t);
+    size_t limit = is_get ? iface->config.max_get : iface->config.max_put;
+    urma_jfs_wr_t wr = {0}, *bad_wr = NULL;
+    urma_sge_t local = {0}, remote = {0};
+    urma_target_seg_t *tseg;
+    uct_urma_iface_send_op_t *op;
+    uint16_t fence_beat;
+    size_t length;
+    ucs_status_t ret;
+    urma_status_t status;
+
+    if (ucs_unlikely(limit == 0)) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+    UCT_SKIP_ZERO_LENGTH(iovcnt);
+    if (ucs_unlikely((iovcnt != 1) || (iov == NULL) || (iov->count != 1))) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+    length = iov->length;
+    UCT_SKIP_ZERO_LENGTH(length);
+    if (ucs_unlikely(length > limit)) {
+        return UCS_ERR_EXCEEDS_LIMIT;
+    }
+    if (ucs_unlikely((iov->memh == UCT_MEM_HANDLE_NULL) || (iov->buffer == NULL) ||
+                     (rkey == UCT_INVALID_RKEY) || (remote_addr > UINT64_MAX - (length - 1)))) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+    UCT_RM_URMA_CHECK_RES(iface, ep);
+    if (is_get) {
+        UCT_URMA_CHECK_NUM_READ_RET(&iface->super, UCS_ERR_NO_RESOURCE);
+    }
+    ret = uct_urma_ep_get_tseg(&iface->super, rkey, &tseg);
+    if (ucs_unlikely(ret != UCS_OK)) {
+        return ret;
+    }
+
+    /* Reserve before DMA, including GETs without a user callback. */
+    op = uct_urma_iface_get_send_op(&iface->super);
+    if (ucs_unlikely(op == NULL)) {
+        return UCS_ERR_NO_RESOURCE;
+    }
+    uct_urma_sge_fill_iov(&local, iov, 1);
+    UCT_URMA_FILL_SGE_BUF(&remote, remote_addr, length, tseg);
+    UCT_URMA_FILL_SRC_SGL_BUF(&wr.rw.src, is_get ? &remote : &local, 1);
+    UCT_URMA_FILL_SRC_SGL_BUF(&wr.rw.dst, is_get ? &local : &remote, 1);
+    uct_rm_urma_init_base_wr(&wr, iface, is_get ? URMA_OPC_READ : URMA_OPC_WRITE,
+                             ep, 1, URMA_INLINE_DISABLE, URMA_SOLICITED_DISABLE);
+    fence_beat = ep->super.fi.fence_beat;
+    uct_urma_ep_fm(&iface->super, &ep->super, &wr);
+    status = urma_post_jetty_send_wr(ep->rm_urma_jetty->jetty, &wr, &bad_wr);
+    if (ucs_unlikely(status != URMA_SUCCESS)) {
+        ep->super.fi.fence_beat = fence_beat;
+        uct_urma_iface_put_send_op(op);
+        if ((status == URMA_EAGAIN) || (status == URMA_ENOMEM)) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+        ucs_error("RM/CTP %s post failed: status=%d bytes=%zu",
+                  is_get ? "GET" : "PUT", status, length);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    uct_rm_urma_update_tx_resources_status(ep, iface, wr.flag.bs.complete_enable);
+    op->user_comp = comp;
+    op->length    = length;
+    if (is_get) {
+        op->handler = uct_urma_ep_get_zcopy_completion_handler;
+        op->flags  |= UCT_URMA_IFACE_SEND_OP_FLAG_IOV;
+        UCT_URMA_READ_POSTED(iface, length);
+        UCT_TL_EP_STAT_OP(&ep->super.super, GET, ZCOPY, length);
+    } else {
+        op->handler = uct_urma_send_op_completion_handler;
+        op->flags  |= UCT_URMA_IFACE_SEND_OP_FLAG_ZCOPY;
+        UCT_TL_EP_STAT_OP(&ep->super.super, PUT, ZCOPY, length);
+    }
+    uct_urma_outstanding_queue_add_send_op_sn(&ep->super.txqp, op, ep->super.status.pi);
+    iface->rma[is_get].count++;
+    iface->rma[is_get].bytes  += length;
+    iface->rma[is_get].largest = ucs_max(iface->rma[is_get].largest, length);
+    return UCS_INPROGRESS;
+}
+
 ucs_status_t uct_rm_urma_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, size_t iovcnt,
                                       uint64_t remote_addr, uct_rkey_t rkey,
                                       uct_completion_t *comp)
 {
-    uct_rm_urma_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rm_urma_iface_t);
-    uct_rm_urma_ep_t *ep = ucs_derived_of(tl_ep, uct_rm_urma_ep_t);
-    size_t total_length = uct_iov_total_length(iov, iovcnt);
-    urma_jetty_t *jetty = ep->rm_urma_jetty->jetty;
-    urma_sge_t src_sge_buf[UCT_URMA_MAX_IOV] = {0};
-    urma_jfs_wr_t *wr = &(iface->super.send_wr);
-    urma_target_seg_t *target_seg = NULL;
-    urma_jfs_wr_t *bad_wr = NULL;
-    urma_status_t status;
-    urma_sge_t dst_sge;
-    ucs_status_t ret;
-    size_t sge_cnt;
-
-    ucs_trace_func("");
-
-    UCT_CHECK_IOV_SIZE(iovcnt, iface->super.config.max_send_sge, "uct_rm_urma_ep_put_zcopy");
-    UCT_CHECK_LENGTH(total_length, 0, UCT_URMA_MAX_MESSAGE_SIZE, "put_zcopy");
-    UCT_RM_URMA_CHECK_RES(iface, ep);
-    UCT_SKIP_ZERO_LENGTH(total_length);
-    UCT_TL_EP_STAT_OP(&ep->super.super, PUT, ZCOPY, total_length);
-
-    ret = uct_urma_ep_get_tseg(&iface->super, rkey, &target_seg);
-    if (ucs_unlikely(ret != UCS_OK)) {
-        ucs_error("In function ep put zcopy, get target tseg failed");
-        goto out;
-    }
-
-    sge_cnt = uct_urma_sge_fill_iov(src_sge_buf, iov, iovcnt);
-
-    UCT_URMA_FILL_SRC_SGL_BUF(&wr->rw.src, src_sge_buf, sge_cnt);
-    UCT_URMA_FILL_WR_SG_BUF(&wr->rw.dst, remote_addr, total_length, target_seg, 1, &dst_sge);
-
-    uct_rm_urma_init_base_wr(wr, iface, URMA_OPC_WRITE, ep, 1, URMA_INLINE_DISABLE, URMA_SOLICITED_DISABLE);
-    uct_urma_ep_fm(&iface->super, &ep->super, wr);
-
-    status = urma_post_jetty_send_wr(jetty, wr, &bad_wr);
-    if (ucs_unlikely(status != URMA_SUCCESS)) {
-        /* if status is URMA_ENOMEM, This error occurs in the following two scenarios:
-            1.the status of qp is incorrect(only for 1822 card)
-            2. the sq/cq queue overflows(1822 card and Mellanox card ) */
-        (void)memset(wr, 0, sizeof(urma_jfs_wr_t));
-        ucs_fatal("In function ep put zcopy, urma_post_jetty_send_wr() failed, status:0x%x.\n", status);
-    }
-
-    uct_rm_urma_update_tx_resources_status(ep, iface, wr->flag.bs.complete_enable);
-    uct_urma_tx_outstanding_queue_add_send_comp(&iface->super, &ep->super.txqp, uct_urma_send_op_completion_handler,
-                                                comp, ep->super.status.pi,
-                                                0 | UCT_URMA_IFACE_SEND_OP_FLAG_ZCOPY, total_length);
-    ret = UCS_INPROGRESS;
-
-out:
-    return ret;
+    return uct_rm_urma_ep_rma_zcopy(tl_ep, iov, iovcnt, remote_addr, rkey, comp, 0);
 }
 
 ucs_status_t uct_rm_urma_ep_get_zero_bytes(uct_rm_urma_ep_t *ep, uct_rm_urma_iface_t *iface,
@@ -488,53 +526,7 @@ ucs_status_t uct_rm_urma_ep_get_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov,
                                       size_t iovcnt, uint64_t remote_addr,
                                       uct_rkey_t rkey, uct_completion_t *comp)
 {
-    uct_rm_urma_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rm_urma_iface_t);
-    uct_rm_urma_ep_t *ep = ucs_derived_of(tl_ep, uct_rm_urma_ep_t);
-    size_t total_length = uct_iov_total_length(iov, iovcnt);
-    urma_jetty_t *jetty = ep->rm_urma_jetty->jetty;
-    urma_sge_t src_sge_buf[UCT_URMA_MAX_IOV] = {0};
-    urma_jfs_wr_t *wr = &(iface->super.send_wr);
-    urma_target_seg_t *target_seg = NULL;
-    urma_jfs_wr_t *bad_wr = NULL;
-    urma_status_t status;
-    urma_sge_t dst_sge;
-    ucs_status_t ret;
-    size_t sge_cnt;
-
-    UCT_CHECK_IOV_SIZE(iovcnt, iface->super.config.max_send_sge, "uct_rm_urma_ep_get_zcopy");
-    UCT_CHECK_LENGTH(total_length, 0, iface->super.config.max_get_zcopy, "get_zcopy");
-    UCT_SKIP_ZERO_LENGTH(total_length);
-    UCT_RM_URMA_CHECK_RES(iface, ep);
-
-    ret = uct_urma_ep_get_tseg(&iface->super, rkey, &target_seg);
-    if (ucs_unlikely(ret != UCS_OK)) {
-        ucs_error("In function ep_get_zcopy, get target seg failed");
-        goto out;
-    }
-
-    sge_cnt = uct_urma_sge_fill_iov(src_sge_buf, iov, iovcnt);
-
-    UCT_URMA_FILL_SRC_SGL_BUF(&wr->rw.dst, src_sge_buf, sge_cnt);
-    UCT_URMA_FILL_WR_SG_BUF(&wr->rw.src, remote_addr, total_length, target_seg, 1, &dst_sge);
-    UCT_TL_EP_STAT_OP(&ep->super.super, GET, ZCOPY, total_length);
-
-    uct_rm_urma_init_base_wr(wr, iface, URMA_OPC_READ, ep, 1, URMA_INLINE_DISABLE, URMA_SOLICITED_DISABLE);
-
-    status = urma_post_jetty_send_wr(jetty, wr, &bad_wr);
-    if (ucs_unlikely(status != URMA_SUCCESS)) {
-        (void)memset(wr, 0, sizeof(urma_jfs_wr_t));
-        ucs_fatal("In function ep_get_zcopy, urma_post_jetty_send_wr() failed, status:0x%x.\n", status);
-    }
-
-    uct_rm_urma_update_tx_resources_status(ep, iface, wr->flag.bs.complete_enable);
-    uct_urma_tx_outstanding_queue_add_send_comp(&iface->super, &ep->super.txqp, uct_urma_ep_get_zcopy_completion_handler,
-                                                comp, ep->super.status.pi,
-                                                0 | UCT_URMA_IFACE_SEND_OP_FLAG_IOV, total_length);
-    UCT_URMA_READ_POSTED(iface, total_length);
-    ret = UCS_INPROGRESS;
-
-out:
-    return ret;
+    return uct_rm_urma_ep_rma_zcopy(tl_ep, iov, iovcnt, remote_addr, rkey, comp, 1);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -789,11 +781,10 @@ ucs_status_t uct_rm_urma_ep_pending_add(uct_ep_h tl_ep, uct_pending_req_t *r, un
     uct_rm_urma_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rm_urma_iface_t);
     uct_rm_urma_ep_t *ep = ucs_derived_of(tl_ep, uct_rm_urma_ep_t);
 
-    /* ep can tx if
-     * - iface has resources: cqe and tx skb
-     * - jfs has resources
-     */
-    if (uct_urma_iface_has_tx_resources(&iface->super) &&
+    /* A nonempty queue blocks a fresh post even after TX credits return.
+     * Returning BUSY here would make UCP retry it without running progress. */
+    if (ucs_arbiter_group_is_empty(&ep->arb_group) &&
+        uct_urma_iface_has_tx_resources(&iface->super) &&
         uct_rm_urma_ep_can_send(ep) && iface->super.tx.jfc_available > 0) {
         return UCS_ERR_BUSY;
     }
@@ -1069,7 +1060,7 @@ ucs_arbiter_cb_result_t uct_rm_urma_ep_process_pending(ucs_arbiter_t *arbiter, u
     uct_rm_urma_iface_t *iface = ucs_derived_of(ep->super.super.super.iface, uct_rm_urma_iface_t);
     ucs_status_t status;
 
-    status = uct_rm_urma_iface_invoke_pending_cb(iface, req);
+    status = uct_rm_urma_iface_invoke_pending_cb(iface, group, req);
     if (status == UCS_OK) {
         return UCS_ARBITER_CB_RESULT_REMOVE_ELEM;
     } else if (status == UCS_INPROGRESS) {

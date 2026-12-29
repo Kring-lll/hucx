@@ -124,6 +124,10 @@ static UCS_F_ALWAYS_INLINE uint8_t uct_rm_urma_fc_get_fc_hdr(uint8_t id)
             return UCS_ERR_CANCELED; \
         } \
         ucs_assert(_ep->super.flags & UCT_RM_URMA_EP_FLAG_CONNECTED); \
+        if (ucs_unlikely(uct_rm_urma_iface_pending_blocked(_iface, &(_ep)->arb_group))) { \
+            UCS_STATS_UPDATE_COUNTER((_ep)->super.super.stats, UCT_EP_STAT_NO_RES, 1); \
+            return UCS_ERR_NO_RESOURCE; \
+        } \
         UCT_RM_URMA_CHECK_JFC_RET(_iface, _ep, UCS_ERR_NO_RESOURCE) \
         UCT_RM_URMA_CHECK_TX_QUEUE_RET(_ep, UCS_ERR_NO_RESOURCE) \
     }
@@ -154,8 +158,7 @@ static UCS_F_ALWAYS_INLINE uint8_t uct_rm_urma_fc_get_fc_hdr(uint8_t id)
 
 #define UCT_RM_URMA_CHECK_RES_AND_FC(_iface, _ep, _am_id) \
     UCT_RM_URMA_CHECK_RES(_iface, _ep) \
-    UCT_RM_URMA_CHECK_FC(_iface, _ep, _am_id) \
-    uct_rm_urma_iface_check_pending(_iface, &(_ep)->arb_group);
+    UCT_RM_URMA_CHECK_FC(_iface, _ep, _am_id)
 
 #define UCT_RM_URMA_UPDATE_FC_WND(_iface, _fc) \
     { \

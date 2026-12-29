@@ -75,16 +75,21 @@ struct uct_rm_urma_iface {
          * piggy-back credits grant to the counter AM, if any. */
         int16_t                fc_soft_thresh;
         uint8_t                flush_by_fc;
+        size_t                 max_put;
+        size_t                 max_get;
     } config;
+    struct {
+        uint64_t               count;
+        uint64_t               bytes;
+        size_t                 largest;
+    } rma[2]; /* successful posts: PUT, GET */
     struct {
         ucs_mpool_t            pending_mp; /* pool for FC grant and keepalive pending requests */
         ucs_arbiter_t          arbiter;
         ucs_list_link_t        retired;
         unsigned               progressing;
         ucs_status_t           error;
-#if UCS_ENABLE_ASSERT
-        int                    in_pending;
-#endif
+        ucs_arbiter_group_t    *pending_group; /* EP currently being dispatched */
     } tx;
 
     UCS_STATS_NODE_DECLARE(stats)
@@ -95,6 +100,7 @@ typedef struct uct_rm_urma_iface_config {
     unsigned                   flush_mode;
     unsigned                   tx_jfc_len;
     unsigned                   ctp_priority;
+    size_t                     rma_max_zcopy;
     double                     soft_thresh;
 } uct_rm_urma_iface_config_t;
 
@@ -105,30 +111,28 @@ uct_rm_urma_have_jfc_avail(uct_rm_urma_iface_t* iface)
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
-uct_rm_urma_iface_invoke_pending_cb(uct_rm_urma_iface_t *iface, uct_pending_req_t *req)
+uct_rm_urma_iface_invoke_pending_cb(uct_rm_urma_iface_t *iface,
+                                    ucs_arbiter_group_t *group, uct_pending_req_t *req)
 {
+    ucs_arbiter_group_t *prev = iface->tx.pending_group;
     ucs_status_t status;
 
     ucs_trace_data("Progressing pending request");
-#if UCS_ENABLE_ASSERT
-    iface->tx.in_pending = 1;
-#endif
-
+    iface->tx.pending_group = group;
     status = req->func(req);
-
-#if UCS_ENABLE_ASSERT
-    iface->tx.in_pending = 0;
-#endif
+    iface->tx.pending_group = prev;
     ucs_trace_data("Status returned from progress pending: %s",
                    ucs_status_string(status));
 
     return status;
 }
 
-static UCS_F_ALWAYS_INLINE void
-uct_rm_urma_iface_check_pending(uct_rm_urma_iface_t *iface, ucs_arbiter_group_t *arb_group)
+/* A completion (e.g. RNDV GET -> ATS) can post before pending dispatch.
+ * Only the currently dispatched EP may progress past its own queued work. */
+static UCS_F_ALWAYS_INLINE int
+uct_rm_urma_iface_pending_blocked(uct_rm_urma_iface_t *iface, ucs_arbiter_group_t *group)
 {
-    ucs_assert(iface->tx.in_pending || ucs_arbiter_group_is_empty(arb_group));
+    return !ucs_arbiter_group_is_empty(group) && (iface->tx.pending_group != group);
 }
 
 void uct_rm_urma_iface_gc(uct_rm_urma_iface_t *iface);

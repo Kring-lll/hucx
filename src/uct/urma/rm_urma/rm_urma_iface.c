@@ -56,6 +56,10 @@ ucs_config_field_t uct_rm_urma_iface_config_table[] = {
      "JFS priority for the RM/CTP Jetty. Must be a CTP priority on the device.",
      ucs_offsetof(uct_rm_urma_iface_config_t, ctp_priority), UCS_CONFIG_TYPE_UINT},
 
+    {"RMA_MAX_ZCOPY", "0",
+     "Experimental RM rendezvous PUT/GET limit per WR. 0 disables both.",
+     ucs_offsetof(uct_rm_urma_iface_config_t, rma_max_zcopy), UCS_CONFIG_TYPE_MEMUNITS},
+
     {"TX_JFC_LEN", "4096",
      "Length of send completion queue. This limits the total number of outstanding signaled sends.",
      ucs_offsetof(uct_rm_urma_iface_config_t, tx_jfc_len), UCS_CONFIG_TYPE_UINT},
@@ -135,13 +139,22 @@ static ucs_status_t uct_rm_urma_iface_query(uct_iface_h tl_iface, uct_iface_attr
         return status;
     }
 
-    /* Only AM short and bcopy have a validated RM wire format. Keep RMA,
-     * atomic, keepalive and zcopy out of UCP protocol selection. */
+    /* Keep AM zcopy, short/bcopy RMA and atomics disabled. */
     iface_attr->iface_addr_len = sizeof(uct_rm_urma_iface_addr_t);
     iface_attr->ep_addr_len    = 0;
     iface_attr->cap.flags &= UCT_IFACE_FLAG_AM_SHORT | UCT_IFACE_FLAG_AM_BCOPY |
                              UCT_IFACE_FLAG_PENDING  | UCT_IFACE_FLAG_CB_SYNC;
     iface_attr->cap.flags |= UCT_IFACE_FLAG_CONNECT_TO_IFACE;
+    if (iface->config.max_put > 0) {
+        iface_attr->cap.flags |= UCT_IFACE_FLAG_PUT_ZCOPY;
+        iface_attr->cap.put.max_zcopy = iface->config.max_put;
+        iface_attr->cap.put.max_iov   = 1;
+    }
+    if (iface->config.max_get > 0) {
+        iface_attr->cap.flags |= UCT_IFACE_FLAG_GET_ZCOPY;
+        iface_attr->cap.get.max_zcopy = iface->config.max_get;
+        iface_attr->cap.get.max_iov   = 1;
+    }
     /* The AM short path uses separate SGEs for the header and payload. */
     if ((iface->super.config.max_send_sge < 2) ||
         (iface->super.config.max_inline < sizeof(uct_urma_am_short_hdr_t))) {
@@ -510,6 +523,7 @@ static void uct_rm_urma_deal_with_send_cr(uct_rm_urma_iface_t *iface,
             /* Credit first; callbacks may send or request EP destruction. */
             uct_urma_iface_txqp_completion_desc(&ep->super.txqp,
                                              ep->super.status.ci);
+            uct_urma_iface_update_reads(&iface->super);
         }
     }
 }
@@ -585,9 +599,7 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_rm_urma_init_iface_attr(uct_rm_urma_
     char *dev_name = NULL;
     ucs_status_t status;
 
-#if UCS_ENABLE_ASSERT
-    iface->tx.in_pending = 0;
-#endif
+    iface->tx.pending_group = NULL;
 
     iface->progress = uct_rm_urma_iface_progress;
     ucs_arbiter_init(&iface->tx.arbiter);
@@ -603,6 +615,16 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_rm_urma_init_iface_attr(uct_rm_urma_
     if ((iface->super.config.tx_max_wr < 2) || (iface->super.tx.jfc_available <= 0)) {
         return UCS_ERR_INVALID_PARAM;
     }
+
+    /* SEND's segment limit does not define the RMA work request limit. */
+    iface->config.max_put = ucs_min(config->rma_max_zcopy, UCT_URMA_MAX_MESSAGE_SIZE);
+    iface->config.max_put = ucs_min(iface->config.max_put,
+                                    uct_urma_iface_device(&iface->super)->dev_attr.dev_cap.max_msg_size);
+    iface->config.max_get = ucs_min(iface->config.max_put, iface->super.config.max_get_zcopy);
+    if (iface->super.tx.reads_available <= 0) {
+        iface->config.max_get = 0;
+    }
+    memset(iface->rma, 0, sizeof(iface->rma));
 
     /* Flush mode */
     if (config->flush_mode == UCT_RM_URMA_FLUSH_MODE_AUTO) {
@@ -727,12 +749,20 @@ static UCS_CLASS_CLEANUP_FUNC(uct_rm_urma_iface_t)
 {
     uct_rm_urma_ep_t *ep;
     uct_rm_urma_target_t *target, *tmp;
+    unsigned i;
 
     ucs_trace_func("");
 
     uct_base_iface_progress_disable(&self->super.super.super, UCT_PROGRESS_SEND | UCT_PROGRESS_RECV);
     ++self->tx.progressing;
     self->tx.error = UCS_ERR_CANCELED;
+    for (i = 0; i < 2; ++i) {
+        if (self->rma[i].count != 0) {
+            ucs_info("rm_urma: RMA posts op=%s wr=%" PRIu64 " bytes=%" PRIu64 " max=%zu",
+                     i ? "GET" : "PUT", self->rma[i].count, self->rma[i].bytes,
+                     self->rma[i].largest);
+        }
+    }
     /* Release DMA buffers and remote targets only after stopping the SQ. */
     if (urma_delete_jetty(self->jetty.jetty) != URMA_SUCCESS) {
         ucs_fatal("Failed to stop RM shared Jetty");
