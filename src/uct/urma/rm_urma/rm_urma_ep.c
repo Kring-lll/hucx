@@ -1033,6 +1033,13 @@ ucs_status_t uct_rm_urma_ep_flush(uct_ep_h tl_ep, unsigned flags,
         /* Cancellation still waits for local DMA completion. */
         ep->super.flags |= UCT_RM_URMA_EP_FLAG_FLUSH_CANCEL;
     }
+    /* A queued AM may not have a WR sequence number yet. Let UCP queue
+     * the flush behind it before taking a snapshot of the posted WRs.
+     * A flush dispatched from this EP's pending group must make progress. */
+    if (!(flags & UCT_FLUSH_FLAG_CANCEL) &&
+        uct_rm_urma_iface_pending_blocked(iface, &ep->arb_group)) {
+        return UCS_ERR_NO_RESOURCE;
+    }
     if (ep->super.status.pi == ep->super.status.ci) {
         UCT_TL_EP_STAT_FLUSH(&ep->super.super);
         return UCS_OK;
